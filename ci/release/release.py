@@ -6,21 +6,27 @@ import json
 import os
 import shutil
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import builds
+import cache
+import image_state
 import publish
 import registry
 import source
 import workers
-from model import (DOMAINS, IMAGE_TARGETS, OUT, ROOT, check_identity, checked_relative, env,
+import transport
+from model import (DOMAINS, IMAGE_TARGETS, OUT, ROOT, check_identity, checked_relative, enabled, env,
                    extract_zip, identity, merge_results, pack_directory, read_json, require, run,
                    sha256, write_json)
 
 
-def auth():
+def auth(push=True):
     auths = {}
-    for name in registry.REGISTRIES:
+    for name in registry.REGISTRIES if push else []:
         prefix = registry.prefix(name)
         if name == 'private' and env('REGISTRY_PRIVATE_ANONYMOUS', 'false') == 'true':
             continue
@@ -36,9 +42,21 @@ def auth():
 
 def bundle_frontend(context):
     if context['deploy_oss'] or any(t in DOMAINS['web'] + DOMAINS['service'] for t in context['targets']):
+        endpoints = publish.releases(context)
+        for endpoint in sorted(endpoints, key=lambda item: item.provider != 'gitea'):
+            asset = endpoint.assets().get('frontend.zip')
+            if asset:
+                (OUT / 'frontend.zip').write_bytes(endpoint.content(asset))
+                extract_zip(OUT / 'frontend.zip', OUT)
+                check = read_json(OUT / 'dist-web/release.json')
+                require(check == {k: context[k] for k in ('version', 'source_sha')}, 'Cached frontend source mismatch')
+                for destination in endpoints:
+                    destination.put(OUT / 'frontend.zip')
+                print('Reused the verified frontend archive', flush=True)
+                return
         dist = builds.frontend(context)
         pack_directory(dist, OUT / 'frontend.zip', 'dist-web')
-        for endpoint in publish.releases(context):
+        for endpoint in endpoints:
             endpoint.put(OUT / 'frontend.zip')
 
 
@@ -46,18 +64,19 @@ def reserve(context):
     if context['deploy_oss']:
         from oss import preflight
         preflight()  # Reject missing settings or access before any publication.
-    source.synchronize(context)
-    publish.releases(context)
+    if enabled(context, 'publish_release'):
+        image_state.check_source(context)  # A previous image-only publication also owns this version.
+        source.synchronize(context)  # Release tags; master mirroring is independently controlled.
+        publish.releases(context)
+    if enabled(context, 'push_images') and any(t in IMAGE_TARGETS for t in context['targets']):
+        source.check_primary_version(context)
+        image_state.reserve(context)
 
 
-def consume_worker(context, task, targets, **extra):
+def consume_worker(context, task, targets, cancel_event=None, **extra):
     if task == 'native-arm' and (OUT / 'frontend.zip').exists():
-        extra['frontend_sha256'] = sha256(OUT / 'frontend.zip')
-        endpoint = publish.Release('github', context)
-        asset = endpoint.assets().get('frontend.zip')
-        require(asset, 'Shared frontend release asset is missing')
-        extra['frontend_asset_id'] = asset['id']
-    result, directory, record = workers.dispatch(context, task, targets, **extra)
+        extra['input_files'] = [OUT / 'frontend.zip']
+    result, directory, record = workers.dispatch(context, task, targets, cancel_event=cancel_event, **extra)
     files = []
     for item in result.get('files', []):
         require(item['target'] in targets and item['name'] == Path(item['path']).name, 'Invalid worker file name')
@@ -76,34 +95,47 @@ def domain(context, name):
     result = {'schema': 1, **identity(context), 'targets': [], 'files': [], 'images': [], 'worker_runs': [],
               'status': 'running', 'domain': name}
     path = OUT / ('result-' + name + '.json')
+    started = time.monotonic()
+    stop = threading.Event()
+    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='release-worker')
     try:
-        cached = {target: publish.restore_target(context, target, OUT / 'files') for target in targets}
+        endpoints = publish.releases(context)
+        cached = {target: publish.restore_target(context, target, OUT / 'files', endpoints) for target in targets}
+        arm = None
+        if name == 'service' and 'service-arm' in targets and not cached['service-arm']:
+            arm = pool.submit(consume_worker, context, 'native-arm', ['service-arm'], cancel_event=stop)
         if name in ('desktop', 'android'):
             groups = ({'android': DOMAINS['android']} if name == 'android' else
                       {'desktop-linux': ['appimage', 'rpm', 'snap'], 'desktop-macos': ['dmg'], 'desktop-windows': ['exe']})
+            pending_workers = {}
             for task, group in groups.items():
                 pending = [target for target in targets if target in group and not cached[target]]
                 if not pending:
                     continue
-                _, _, record, built_files = consume_worker(context, task, pending)
+                future = pool.submit(consume_worker, context, task, pending, cancel_event=stop)
+                pending_workers[future] = pending
+            for future in as_completed(pending_workers):
+                pending = pending_workers[future]
+                _, _, record, built_files = future.result()
                 require(sorted(f['target'] for f in built_files) == sorted(pending), 'Worker file target coverage mismatch')
                 for target in pending:
                     files = [file for file in built_files if file['target'] == target]
-                    publish.save_checkpoint(context, target, files, [], [record])
+                    publish.save_checkpoint(context, target, files, [], [record], endpoints)
                     cached[target] = publish.target_receipt(context, target, files, [], [record])
         for target in targets:
+            print(f'{name}: verify and publish {target}', flush=True)
             receipt = cached[target]
             if receipt:
                 for image in receipt['images']:
                     registry.distribute(image, context)
                 # Also repairs a one-provider upload failure without rebuilding signed/randomized bytes.
-                publish.publish_target(context, target, receipt['files'], receipt['images'], receipt['worker_runs'])
+                publish.publish_target(context, target, receipt['files'], receipt['images'], receipt['worker_runs'], endpoints)
                 files, images, runs = receipt['files'], receipt['images'], receipt['worker_runs']
             else:
                 files, images, runs = [], [], []
                 if target in IMAGE_TARGETS:
                     if target == 'service-arm':
-                        worker, directory, record, _ = consume_worker(context, 'native-arm', [target])
+                        worker, directory, record, _ = arm.result()
                         require(len(worker['archives']) == 1, 'Native worker must return one image')
                         archive = worker['archives'][0]
                         image = registry.stage('docker-archive:' + str(directory / archive['path']), context, target)
@@ -112,17 +144,18 @@ def domain(context, name):
                     else:
                         archive_ref = builds.build_local(context, target)
                         image = registry.stage(archive_ref, context, target)
-                        worker, _, record, _ = consume_worker(context, 'smoke-' + image['arch'], [target],
-                                                              image=image['worker_source'])
+                        inputs = ({'image': image['worker_source']} if image['worker_source'] else
+                                  {'input_files': [registry.worker_archive(image)], 'image_config': image['config_digest']})
+                        worker, _, record, _ = consume_worker(context, 'smoke-' + image['arch'], [target], **inputs)
                         require(worker.get('verified_images') == [target], 'Image was not verified')
                         runs.append(record)
                     images.append(image)
                 else:
                     files.append(builds.build_local(context, target))
-                publish.save_checkpoint(context, target, files, images, runs)
+                publish.save_checkpoint(context, target, files, images, runs, endpoints)
                 for image in images:
                     registry.distribute(image, context)
-                publish.publish_target(context, target, files, images, runs)
+                publish.publish_target(context, target, files, images, runs, endpoints)
             result['targets'].append(target)
             result['files'].extend(files)
             result['images'].extend(images)
@@ -137,6 +170,10 @@ def domain(context, name):
         result['error_type'] = type(error).__name__
         raise
     finally:
+        if result['status'] != 'success':
+            stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        result['elapsed_seconds'] = round(time.monotonic() - started, 3)
         write_json(path, result)
 
 
@@ -144,14 +181,19 @@ def finalize(context):
     results = [read_json(path) for path in sorted(OUT.glob('result-*.json'))]
     merged = merge_results(context, results)
     endpoints, manifest = publish.combined_manifest(context, merged)
-    state = {'schema': 1, **identity(context), 'status': 'finalizing', 'steps': {}}
+    state = {'schema': 1, **identity(context), 'status': 'finalizing',
+             'actions': {key: enabled(context, key) for key in ('deploy_oss', 'publish_release', 'push_images', 'sync_repos')},
+             'steps': {'release': 'pending' if endpoints else 'skipped',
+                       'images': 'pending' if enabled(context, 'push_images') else 'skipped',
+                       'oss': 'pending' if context['deploy_oss'] else 'skipped'}}
     path = OUT / 'publication.json'
     try:
-        if context['update_latest']:
+        if enabled(context, 'push_images') and context['update_latest']:
             state['steps']['latest'] = []
             for image in merged['images']:
                 state['steps']['latest'].extend(registry.promote_latest(image, context))
                 write_json(path, state)
+            state['steps']['images'] = 'success'
         if context['deploy_oss']:
             from oss import deploy
             state['steps']['oss'] = deploy(context, OUT / 'dist-web')
@@ -160,6 +202,8 @@ def finalize(context):
             endpoint.finish(manifest, context.get('release_notes'))
             state['steps'][endpoint.provider] = 'public'
             write_json(path, state)
+        if endpoints:
+            state['steps']['release'] = 'success'
         state['status'] = 'success'
     except BaseException as error:
         state['status'] = 'partial-failure'
@@ -194,7 +238,8 @@ def worker():
     require(read_json(ROOT / 'password-xl-web/package.json')['version'] == context['version'], 'Worker version mismatch')
     require(context['request_id'] == env('WORKER_REQUEST_ID'), 'Worker request mismatch')
     targets, task = context['targets'], context['task']
-    result = {'schema': 1, **identity(context), 'request_id': context['request_id'], 'targets': targets,
+    result = {'schema': 1, **identity(context), 'request_id': context['request_id'],
+              'workflow_sha': context.get('workflow_sha'), 'targets': targets,
               'files': [], 'archives': [], 'verified_images': [], 'status': 'running'}
     output = OUT / 'worker'
     output.mkdir(parents=True, exist_ok=True)
@@ -205,17 +250,8 @@ def worker():
             result['files'] = builds.desktop(context, targets)
         elif task == 'native-arm':
             require(targets == ['service-arm'], 'Invalid native worker request')
-            if context.get('validation_only'):
-                # Internal integration checks run before reserving an immutable release tag.
-                builds.frontend(context)
-            else:
-                from api import Api
-                api = Api('https://api.github.com', env('GH_WORKER_TOKEN'), True)
-                repo_path = '/repos/' + env('GITHUB_REPO')
-                api.download(repo_path + '/releases/assets/' + str(int(context['frontend_asset_id'])), OUT / 'frontend.zip',
-                             headers={'Accept': 'application/octet-stream'})
-                require(sha256(OUT / 'frontend.zip') == context['frontend_sha256'], 'Shared frontend checksum mismatch')
-                extract_zip(OUT / 'frontend.zip', OUT)
+            transport.download(context, 'frontend.zip', OUT / 'frontend.zip')
+            extract_zip(OUT / 'frontend.zip', OUT)
             builds.gradle(context, ['build', 'nativeCompile'])
             reference = builds.dockerfile_image(context, targets[0], cloud=True)
             archive = Path(reference.removeprefix('docker-archive:'))
@@ -226,6 +262,18 @@ def worker():
             result['archives'] = [{'target': targets[0], 'path': 'images/' + archive.name, 'sha256': sha256(archive)}]
         elif task in ('smoke-amd64', 'smoke-arm64'):
             require(len(targets) == 1 and targets[0] in IMAGE_TARGETS, 'Invalid smoke request')
+            if context.get('inputs'):
+                archive = OUT / (targets[0] + '.tar.gz')
+                transport.download(context, archive.name, archive)
+                run(['docker', 'load', '-i', str(archive)])
+                image = 'password-xl-worker:' + targets[0]
+                require(run(['docker', 'image', 'inspect', '--format={{.Id}}', image], capture=True) == context['image_config'],
+                        'Loaded image config/rootfs differs from the Jenkins build')
+                from smoke import check_image
+                check_image(image, context, targets[0])
+                result['verified_images'] = targets
+                result['status'] = 'success'
+                return
             image = context['image']
             allowed = os.environ.get('REGISTRY_WORKER_PREFIX') or env('REGISTRY_PRIVATE_PREFIX')
             require('@sha256:' in image and image.startswith(allowed + '/'), 'Invalid image source')
@@ -258,10 +306,11 @@ def worker():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('command', choices=['prepare', 'checkout', 'reserve', 'frontend', 'domain', 'draft', 'finalize', 'worker', 'cancel', 'rollback-oss'])
+    parser.add_argument('command', choices=['prepare', 'checkout', 'sync', 'reserve', 'frontend', 'domain', 'finalize', 'worker', 'cancel', 'rollback-oss'])
     parser.add_argument('--domain', choices=['all', *DOMAINS], default='all')
     parser.add_argument('--deployment')
     args = parser.parse_args()
+    cache.prune()
     if args.command == 'worker':
         return worker()
     if args.command == 'cancel':
@@ -277,16 +326,15 @@ def main():
         require(sha == context['source_sha'], 'Pinned checkout could not be obtained')
         return source.git(['checkout', '--detach', sha], env('GITEA_TOKEN'))
     require(run(['git', 'rev-parse', 'HEAD'], capture=True) == context['source_sha'], 'Jenkins checkout SHA mismatch')
+    if args.command == 'sync':
+        return source.synchronize_repositories(context)
     if args.command == 'reserve':
         return reserve(context)
     if args.command == 'frontend':
         return bundle_frontend(context)
-    if args.command == 'draft':
-        results = [read_json(path) for path in sorted(OUT.glob('result-*.json'))]
-        return publish.combined_manifest(context, merge_results(context, results))
     relevant = DOMAINS[args.domain] if args.command == 'domain' else context['targets']
     if any(t in IMAGE_TARGETS and t in relevant for t in context['targets']):
-        auth()
+        auth(enabled(context, 'push_images'))
     if args.command == 'domain':
         return domain(context, args.domain)
     return finalize(context)

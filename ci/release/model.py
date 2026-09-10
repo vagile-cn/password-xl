@@ -42,15 +42,6 @@ def version_code(version):
     return code
 
 
-def selected_targets(domain, profile, value):
-    require(profile in ('all', 'custom'), 'PROFILE must be all or custom')
-    allowed = TARGETS if domain == 'all' else DOMAINS[domain]
-    selected = allowed if profile == 'all' else [v.strip() for v in value.split(',') if v.strip()]
-    require(bool(selected), 'Select at least one target')
-    require(set(selected) <= set(allowed), f'Unsupported targets for {domain}: {selected}')
-    return [target for target in TARGETS if target in selected]
-
-
 def identity(context):
     return {key: context.get(key) for key in ('version', 'source_sha', 'android_sha')}
 
@@ -81,6 +72,19 @@ def env(name, default=None):
     value = os.environ.get(name, default)
     require(value is not None and str(value).strip(), f'Missing configuration: {name}')
     return value
+
+
+def enabled(context, action):
+    """Missing fields keep archived contexts compatible with the previous publisher."""
+    value = context.get(action, action != 'deploy_oss')
+    require(isinstance(value, bool), 'Invalid publication switch: ' + action)
+    return value
+
+
+def switch(name, default=True):
+    value = env(name, str(default).lower()).lower()
+    require(value in ('true', 'false'), 'Invalid boolean parameter: ' + name)
+    return value == 'true'
 
 
 def run(args, cwd=ROOT, capture=False, extra_env=None):
