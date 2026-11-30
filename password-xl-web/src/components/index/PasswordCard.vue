@@ -104,6 +104,7 @@ const cardDoubleClickIgnoreSelector = [
   '.card-opt-icon',
   '.password-card-icon',
   '.copy-username',
+  '.copy-address',
 ].join(',')
 
 // 批量模式下，操作控件保持原行为，其余卡片区域均可切换选择状态
@@ -121,6 +122,7 @@ const cardBatchSelectionIgnoreSelector = [
   '.card-opt-icon',
   '.password-card-icon',
   '.copy-username',
+  '.copy-address',
 ].join(',')
 
 const handleCardClick = (event: MouseEvent) => {
@@ -382,15 +384,20 @@ watch(
           <li v-if="orderedField.type === 'builtin' && orderedField.key === 'address'">
             <el-text class="password-field-name">地址:</el-text>
             <el-text class="password-field-value">
-              <el-link
-                v-if="isUrl(password.address)"
-                :href="password.address"
-                target="_blank"
-                type="primary"
-              >
-                {{ password.address }}
-              </el-link>
-              <el-text v-else>{{ password.address }}</el-text>
+              <div class="card-address-div">
+                <span v-if="isUrl(password.address)">
+                  <el-link :href="password.address" target="_blank" type="primary">
+                    {{ password.address }}
+                  </el-link>
+                </span>
+                <span v-else>{{ password.address }}</span>
+                <el-tooltip :hide-after="0" :show-after="300" content="复制地址" placement="top">
+                  <span
+                    class="iconfont icon-copy password-card-icon copy-address"
+                    @click="copyText(password.address)"
+                  ></span>
+                </el-tooltip>
+              </div>
             </el-text>
             <div class="clear"></div>
           </li>
@@ -642,8 +649,15 @@ watch(
   word-break: break-all;
 }
 
-.copy-username {
+.copy-username,
+.copy-address {
   margin-left: 10px;
+}
+
+.card-address-div,
+.card-username-div {
+  display: flex;
+  align-items: center;
 }
 
 .card-password-span {
@@ -652,7 +666,8 @@ watch(
 }
 
 .password-card-icon,
-.copy-username {
+.copy-username,
+.copy-address {
   cursor: pointer;
   padding: 5px;
   border-radius: 5px;
@@ -660,7 +675,8 @@ watch(
 }
 
 .password-card-icon:hover,
-.copy-username:hover {
+.copy-username:hover,
+.copy-address:hover {
   background-color: rgba(200, 200, 200, 0.3);
   color: #409eff;
 }

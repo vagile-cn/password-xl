@@ -257,14 +257,20 @@ watch(
       <el-table-column label="名称" min-width="130px" prop="title" sortable></el-table-column>
       <el-table-column label="地址" min-width="200px" prop="address">
         <template #default="scope">
-          <div>
-            <el-link v-if="isUrl(scope.row.address)" :href="scope.row.address" class="address-link" target="_blank"
-                     type="primary">
-              {{ scope.row.address }}
-            </el-link>
-            <el-text v-else>
-              {{ scope.row.address }}
-            </el-text>
+          <div v-if="scope.row.address" class="address-div">
+            <div class="address-text">
+              <el-link v-if="isUrl(scope.row.address)" :href="scope.row.address" class="address-link" target="_blank"
+                       type="primary">
+                {{ scope.row.address }}
+              </el-link>
+              <el-text v-else>
+                {{ scope.row.address }}
+              </el-text>
+            </div>
+            <div>
+              <span class="iconfont icon-copy password-row-icon copy-address"
+                    @click="copyText(scope.row.address)"></span>
+            </div>
           </div>
         </template>
       </el-table-column>
@@ -393,9 +399,15 @@ watch(
   margin-left: 10px
 }
 
+.address-div,
 .username-div, .table-password-div {
   display: flex;
   justify-content: space-between;
+}
+
+.address-text {
+  flex: 1;
+  min-width: 0;
 }
 
 .username-text {
